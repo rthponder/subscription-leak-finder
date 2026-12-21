@@ -14,6 +14,13 @@ from typing import Iterable
 
 import pandas as pd
 
+from entity_resolution import clean_descriptor, resolve_entities
+from time_series import (
+    analyze_amount_series,
+    detect_duplicate_charges,
+    score_periodicity,
+)
+
 try:
     from rapidfuzz import fuzz as _rf_fuzz
 except ImportError:  # pragma: no cover - fallback when rapidfuzz is not installed
@@ -122,6 +129,9 @@ class SubscriptionFinding:
     monthly_cost: float
     yearly_cost: float
     confidence: str = "high"
+    confidence_score: float = 1.0
+    usage_creep: bool = False
+    duplicate_charges: int = 0
 
     def to_dict(self) -> dict[str, object]:
         data = asdict(self)
@@ -138,34 +148,8 @@ def _similarity(a: str, b: str) -> float:
 
 
 def normalize_merchant(description: str) -> str:
-    """Normalize messy bank statement descriptions into clean merchant keys.
-
-    Example:
-        "NFLX*DIGITAL 8882" -> "netflix"
-        "Netflix Inc"       -> "netflix"
-    """
-    text = str(description).lower().strip()
-    text = _DATE_RE.sub(" ", text)
-    text = _REF_CODE_RE.sub(" ", text)
-    text = _NON_ALPHA_RE.sub(" ", text)
-    tokens = [tok for tok in _MULTI_SPACE_RE.sub(" ", text).strip().split() if tok]
-
-    # Check alias on full cleaned phrase before dropping tokens
-    full_phrase = " ".join(tokens)
-    if full_phrase in _BRAND_ALIASES:
-        return _BRAND_ALIASES[full_phrase]
-
-    filtered = [tok for tok in tokens if tok not in _NOISE_TOKENS]
-    cleaned = " ".join(filtered) if filtered else full_phrase
-
-    if cleaned in _BRAND_ALIASES:
-        return _BRAND_ALIASES[cleaned]
-
-    # Check if the leading token is a known abbreviation (e.g. "nflx ..." -> "netflix")
-    if filtered and filtered[0] in _BRAND_ALIASES and len(filtered) == 1:
-        return _BRAND_ALIASES[filtered[0]]
-
-    return cleaned
+    """Normalize messy bank statement descriptions into clean merchant keys."""
+    return clean_descriptor(description)
 
 
 def _display_name(merchant_key: str) -> str:
@@ -175,6 +159,7 @@ def _display_name(merchant_key: str) -> str:
         "apple icloud": "Apple iCloud",
         "openai": "OpenAI",
         "youtube": "YouTube",
+        "aws": "AWS",
     }
     if merchant_key in special:
         return special[merchant_key]
@@ -303,100 +288,63 @@ def _analyze_series(
     hike_threshold: float,
     trial_ratio: float,
 ) -> SubscriptionFinding | None:
-    """Evaluate a single merchant (or plan) transaction series for recurrence and flags."""
-    df = series_df.sort_values("date").reset_index(drop=True)
-    charge_count = len(df)
+    """Evaluate a single merchant (or plan) series using Pillar 3 statistical engine."""
+    dedup_df, dup_count = detect_duplicate_charges(series_df)
+    charge_count = len(dedup_df)
 
-    if charge_count < 2:
+    periodicity = score_periodicity(
+        dedup_df["date"],
+        min_charges=min_charges,
+        gap_tolerance=gap_tolerance,
+    )
+    if periodicity is None or not periodicity.is_regular:
         return None
 
-    gaps = df["date"].diff().dropna().dt.days.astype(int).tolist()
-    if not gaps:
-        return None
-
-    median_gap = float(pd.Series(gaps).median())
-    matched = _match_cycle(median_gap, tolerance=gap_tolerance)
-    if matched is None:
-        return None
-    cycle_name, cycle_days = matched
-
-    # Standard minimum history is 3 charges; allow 2 charges for annual subscriptions at low confidence
-    confidence = "high"
-    if charge_count < min_charges:
-        if cycle_name == "annual" and charge_count == 2:
-            confidence = "low"
-        else:
-            return None
-
-    if not _gaps_are_regular(gaps, cycle_days, tolerance=gap_tolerance):
-        return None
-
-    amounts = df["amount"].astype(float).tolist()
+    amounts = dedup_df["amount"].astype(float).tolist()
     first_amount = amounts[0]
     latest_amount = amounts[-1]
     later_median = float(pd.Series(amounts[1:]).median()) if len(amounts) > 1 else first_amount
 
-    # Step 8 (trial check first so an intro $1 charge doesn't break amount stability)
+    # Forgotten trial check before stability so an intro $0.50-$1 charge doesn't break stability
     small_first_charge = later_median > 0 and (first_amount / later_median) < trial_ratio
-    first_date = df["date"].iloc[0].date()
-    last_date = df["date"].iloc[-1].date()
+    first_date = dedup_df["date"].iloc[0].date()
+    last_date = dedup_df["date"].iloc[-1].date()
     days_since_start = (reference_date - first_date).days
-    started_recently = cycle_name in ("weekly", "monthly") and (0 <= days_since_start <= cycle_days)
+    started_recently = periodicity.cycle in ("weekly", "monthly") and (
+        0 <= days_since_start <= periodicity.cycle_days
+    )
     forgotten_trial = bool(small_first_charge or started_recently)
 
-    # For stability and hike checks, exclude a confirmed intro trial first charge
     core_amounts = amounts[1:] if (small_first_charge and len(amounts) >= 3) else amounts
-    typical_amount = round(float(pd.Series(core_amounts).median()), 2)
-
-    # Step 7: Price hike check (latest exceeds earlier median by > hike_threshold)
-    price_hike = False
-    old_price: float | None = None
-    new_price: float | None = None
-    if len(core_amounts) >= 2:
-        earlier_median = float(pd.Series(core_amounts[:-1]).median())
-        if earlier_median > 0 and (latest_amount - earlier_median) / earlier_median > hike_threshold:
-            # Verify the step-up is clean (either latest alone or a sustained new tier)
-            price_hike = True
-            old_price = round(earlier_median, 2)
-            new_price = round(latest_amount, 2)
-
-    # Step 6: Amount stability (most core amounts close to typical, unless explained by a hike)
-    stable_count = sum(
-        1 for a in core_amounts if typical_amount > 0 and abs(a - typical_amount) / typical_amount <= amount_tolerance
+    amt_result = analyze_amount_series(
+        core_amounts,
+        amount_tolerance=amount_tolerance,
+        hike_threshold=hike_threshold,
     )
-    if price_hike and old_price is not None and new_price is not None:
-        # In a price hike, each charge should match either the old tier or the new tier
-        tier_matches = sum(
-            1
-            for a in core_amounts
-            if (old_price > 0 and abs(a - old_price) / old_price <= amount_tolerance)
-            or (new_price > 0 and abs(a - new_price) / new_price <= amount_tolerance)
-        )
-        if tier_matches / len(core_amounts) < 0.75:
-            return None
-    else:
-        if stable_count / len(core_amounts) < 0.75:
-            return None
+    if not amt_result.is_valid_recurring:
+        return None
 
-    # Step 9: Savings (use latest_amount so post-hike ongoing cost is accurate)
-    monthly_cost = round(latest_amount * (30.0 / cycle_days), 2)
+    monthly_cost = round(latest_amount * (30.0 / periodicity.cycle_days), 2)
     yearly_cost = round(monthly_cost * 12.0, 2)
 
     return SubscriptionFinding(
         merchant=_display_name(merchant_key),
-        cycle=cycle_name,
-        typical_amount=typical_amount,
+        cycle=periodicity.cycle,
+        typical_amount=amt_result.typical_amount,
         latest_amount=round(latest_amount, 2),
         first_charge_date=first_date,
         last_charge_date=last_date,
         charge_count=charge_count,
-        price_hike=price_hike,
-        old_price=old_price,
-        new_price=new_price,
+        price_hike=amt_result.price_hike,
+        old_price=amt_result.old_price,
+        new_price=amt_result.new_price,
         forgotten_trial=forgotten_trial,
         monthly_cost=monthly_cost,
         yearly_cost=yearly_cost,
-        confidence=confidence,
+        confidence=periodicity.confidence_label,
+        confidence_score=periodicity.confidence_score,
+        usage_creep=amt_result.usage_creep,
+        duplicate_charges=dup_count,
     )
 
 
@@ -437,19 +385,24 @@ def detect_subscriptions(
     if work.empty:
         return []
 
-    work["normalized"] = work["description"].map(normalize_merchant)
-    work = work[work["normalized"] != ""]
+    # Hybrid entity resolution (Stage 1 processor/suffix cleaning + Stage 2 TF-IDF clustering)
+    entity_threshold = similarity_threshold / 100.0 if similarity_threshold > 1.0 else similarity_threshold
+    # Map default 85.0 rapidfuzz scale cleanly to 0.72 TF-IDF cosine scale
+    calibrated_threshold = 0.72 if abs(entity_threshold - 0.85) < 1e-6 else entity_threshold
+    raw_to_canonical, _ = resolve_entities(
+        work["description"].tolist(),
+        similarity_threshold=calibrated_threshold,
+    )
+    work["merchant_group"] = work["description"].map(raw_to_canonical)
+    work = work[work["merchant_group"] != ""]
     if work.empty:
         return []
 
     ignore_set = {kw.strip().lower() for kw in (ignore_keywords or ()) if kw.strip()}
     if ignore_set:
-        work = work[~work["normalized"].apply(lambda n: any(kw in n for kw in ignore_set))]
+        work = work[~work["merchant_group"].apply(lambda n: any(kw in n for kw in ignore_set))]
         if work.empty:
             return []
-
-    group_map = group_merchants(work["normalized"], similarity_threshold=similarity_threshold)
-    work["merchant_group"] = work["normalized"].map(group_map)
 
     reference_date = work["date"].max().date()
     findings: list[SubscriptionFinding] = []
