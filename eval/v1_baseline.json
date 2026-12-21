@@ -1,0 +1,82 @@
+{
+  "runs": 20,
+  "subscription": {
+    "tp": 83,
+    "fp": 4,
+    "fn": 97,
+    "precision": 0.954,
+    "recall": 0.4611,
+    "f1": 0.6217
+  },
+  "price_hike": {
+    "tp": 22,
+    "fp": 0,
+    "fn": 38,
+    "precision": 1.0,
+    "recall": 0.3667,
+    "f1": 0.5366
+  },
+  "forgotten_trial": {
+    "tp": 0,
+    "fp": 1,
+    "fn": 20,
+    "precision": 0.0,
+    "recall": 0.0,
+    "f1": 0.0
+  },
+  "category_recall": {
+    "creep": 0.05,
+    "duplicate_glitch": 0.45,
+    "paused": 0.05,
+    "standard": 1.0,
+    "unseen_prefix": 0.2
+  },
+  "latency_ms": {
+    "mean": 15.5,
+    "p95": 29.31
+  },
+  "top_missed": [
+    [
+      "aws",
+      19
+    ],
+    [
+      "peloton",
+      19
+    ],
+    [
+      "figma",
+      17
+    ],
+    [
+      "notion",
+      16
+    ],
+    [
+      "patreon",
+      15
+    ],
+    [
+      "linear",
+      11
+    ]
+  ],
+  "top_false_positives": [
+    [
+      "Chipotle (Plan 2)",
+      1
+    ],
+    [
+      "Local Bakery (Plan 1)",
+      1
+    ],
+    [
+      "Linear Software",
+      1
+    ],
+    [
+      "Notion So",
+      1
+    ]
+  ]
+}
