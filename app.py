@@ -1,12 +1,15 @@
 """Streamlit UI for Subscription Leak Finder.
 
-Keeps all parsing and detection logic in loader.py and detector.py.
-All uploaded data is processed strictly in-session and never stored.
+Keeps all parsing and detection logic in loader.py and detector.py, and optional
+LLM summary generation in llm_helper.py. All uploaded data is processed strictly
+in-session and never stored.
 """
 
 from __future__ import annotations
 
 import io
+import os
+
 import pandas as pd
 import plotly.express as px
 import streamlit as st
@@ -17,6 +20,7 @@ from detector import (
     detect_subscriptions,
     summarize_findings,
 )
+from llm_helper import generate_summary_and_tips
 from loader import StatementLoadError, load_transactions
 from sample_data import generate_sample_dataframe
 
@@ -25,6 +29,19 @@ st.set_page_config(
     page_icon="💸",
     layout="wide",
 )
+
+
+def _get_api_key(sidebar_key: str) -> str:
+    """Resolve Gemini API key from sidebar input, Streamlit secrets, or environment."""
+    if sidebar_key.strip():
+        return sidebar_key.strip()
+    try:
+        secret_key = st.secrets.get("GEMINI_API_KEY", "")
+        if secret_key:
+            return str(secret_key).strip()
+    except Exception:
+        pass
+    return os.environ.get("GEMINI_API_KEY", "").strip()
 
 
 def _status_badge(finding: SubscriptionFinding) -> str:
@@ -100,8 +117,9 @@ def main() -> None:
         "and forgotten trials."
     )
     st.info(
-        "**Privacy note:** All processing happens in-session in memory. "
-        "Your statement is never saved to disk or sent to any external server."
+        "**Privacy note:** All CSV parsing and subscription detection run strictly in-session "
+        "in memory—nothing is stored. The optional AI summary sends only aggregated subscription "
+        "names and totals (never your raw statement) when you click to generate it."
     )
 
     # Sidebar controls
@@ -115,6 +133,13 @@ def main() -> None:
         custom_ignore_raw = st.text_input(
             "Extra merchants to ignore (comma-separated)",
             placeholder="e.g. gym, parking",
+        )
+        st.divider()
+        st.subheader("AI Summary (Optional)")
+        sidebar_api_key = st.text_input(
+            "Gemini API key",
+            type="password",
+            help="Optional override. Leave blank if GEMINI_API_KEY is already set in secrets or environment.",
         )
         st.divider()
         st.markdown(
@@ -239,7 +264,7 @@ def main() -> None:
         },
     )
 
-    # Stretch: export findings to CSV
+    # Export findings to CSV
     csv_bytes = display_df.to_csv(index=False).encode("utf-8")
     st.download_button(
         label="Export findings to CSV",
@@ -247,6 +272,31 @@ def main() -> None:
         file_name="subscription_leak_findings.csv",
         mime="text/csv",
     )
+
+    # Optional AI summary & cancellation tips
+    st.divider()
+    st.subheader("✨ Plain-Language Summary & Cancellation Tips")
+    st.caption(
+        "Opt-in: only the detected subscription names, cycles, and amounts above are sent to Gemini—never raw bank rows."
+    )
+
+    findings_key = tuple((f.merchant, f.latest_amount, f.price_hike, f.forgotten_trial) for f in findings)
+    if st.button("Generate AI summary & tips"):
+        api_key = _get_api_key(sidebar_api_key)
+        with st.spinner("Generating summary and cancellation tips..."):
+            text, used_llm, warning = generate_summary_and_tips(
+                findings,
+                summary,
+                api_key=api_key,
+            )
+        st.session_state["ai_summary_key"] = findings_key
+        st.session_state["ai_summary_result"] = (text, used_llm, warning)
+
+    if st.session_state.get("ai_summary_key") == findings_key:
+        text, used_llm, warning = st.session_state["ai_summary_result"]
+        if warning:
+            st.caption(f"ℹ️ {warning}")
+        st.markdown(text)
 
 
 if __name__ == "__main__":
