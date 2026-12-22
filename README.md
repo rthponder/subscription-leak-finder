@@ -1,73 +1,73 @@
 # Subscription Leak Finder
 
-Find recurring subscriptions, silent price hikes, usage-based creep, forgotten free trials, and overlapping bundles in a bank statement CSV—combining a deterministic ML/statistical engine (`0.995` F1) with opt-in Gemini structured-output and tool-calling features.
 
-**Live Demo:** [Live Demo URL]
 
-## Problem
+Upload a bank statement CSV to spot recurring subscriptions, quiet price rises, creeping bills, forgotten free trials, and overlapping services, all in your browser with no bank login and nothing stored.
 
-Recurring charges are easy to miss across a year of bank statements. Payment processors rewrite merchant descriptors (`PAYPAL *PATREON 4821`, `STRIPE*FIGMA`, `NFLX*DIGITAL 8882`), low-cost introductory trials quietly convert into full-price renewals, cloud/SaaS usage bills creep up month over month, and overlapping plans (such as multiple cloud storage or streaming services) silently drain budgets.
 
-## Key Features
+## Why I built this
 
-- **One-click demo mode:** Click **Load sample data** to test the full pipeline in under 5 seconds on a 12-month synthetic bank statement.
-- **Hybrid merchant entity resolution (`entity_resolution.py`):** Strips payment-processor prefixes (`PAYPAL *`, `SQ *`, `STRIPE*`), reference codes, dates, and generic suffixes, then clusters unseen merchant variants using vectorized character n-gram TF-IDF cosine similarity + token-containment average-linkage clustering.
-- **Statistical recurrence & changepoint engine (`time_series.py`):**
-  - Detects weekly, monthly, quarterly, and annual billing cycles with continuous calibrated confidence scores (`0.0–1.0`), tolerating missed cycles and short pauses.
-  - Deduplicates accidental double-billing glitches within 48 hours and surfaces them as refund alerts.
-  - Runs single-split SSE changepoint search for sharp price hikes and OLS trend + $R^2$ analysis for gradual usage-based creep.
-- **Semantic Category Overlap & Bundle Optimizer (`llm_helper.py`):** Uses Gemini structured JSON (`response_mime_type="application/json"`) to classify services by function and surface consolidation tips, while Python recomputes every dollar total and savings figure deterministically.
-- **Tool-Calling Financial Q&A Copilot (`llm_helper.py`):** Lets users ask free-form what-if questions (*"If I cancel every hike and trial, how much do I save in 3 years?"*). Gemini invokes read-only Python tools (`get_spend_summary`, `list_subscriptions`, `simulate_cancellation`, `get_overlaps_and_anomalies`) so arithmetic is never hallucinated.
-- **Production FastAPI service & CI gate (`api/main.py`, `Dockerfile`, `.github/workflows/ci.yml`):** Exposes `POST /v2/analyze` with zero-retention in-memory streaming, Pydantic schemas, and a GitHub Actions benchmark gate enforcing `F1 >= 0.90`.
-- **Privacy by design:** All CSV parsing and core detection run strictly in-session in memory with zero persistence. Optional Gemini features send only aggregated subscription names, cycles, and amounts—never raw bank rows or dates—and degrade gracefully to offline deterministic fallbacks.
+Most people only realise a free trial has turned into a paid subscription months after the fact. Bank statements make this harder than it needs to be: the same company often appears under slightly different labels each month (`NFLX*DIGITAL 8882` one month, `Netflix Inc` the next), small price rises blend into everyday spending, and most existing trackers ask for your online banking login.
 
-## Benchmark Results (`eval/benchmark.py`)
+I built Subscription Leak Finder for the [Global FinTech Hackathon 2026](https://global-fintech-2026.devpost.com). It takes a plain bank statement CSV, cleans it up in seconds, and shows you where your recurring money is going without saving a single row of your data.
 
-Evaluated across 20 adversarial 12-month statements (180 ground-truth subscriptions spanning standard brands, unseen processor-prefixed merchants, price hikes, forgotten trials, gradual usage creep, paused-and-resumed billing, duplicate glitches, and frequent one-off coffee/food noise):
+## What it does
 
-| Metric | v1 Rule Baseline | v2 ML Engine | Delta |
-| :--- | ---: | ---: | ---: |
-| Subscription Detection F1 | 0.622 | **0.995** | +0.373 |
-| Price Hike / Creep F1 | 0.537 | **0.992** | +0.455 |
-| Forgotten Trial F1 | 0.000 | **1.000** | +1.000 |
-| Unseen Processor-Prefix Recall | 0.200 | **1.000** | +0.800 |
-| Gradual Usage Creep Recall | 0.050 | **1.000** | +0.950 |
-| Mean / p95 Latency per Statement | 45.8 / 52.3 ms | **47.4 / 52.8 ms** | <55 ms |
+- **One-click sample mode:** Click **Load sample data** to try the full app straight away on a realistic 12-month synthetic statement.
+- **Multi-currency support:** Automatically recognises eight common currencies (`USD`, `INR`, `EUR`, `GBP`, `CAD`, `AUD`, `JPY`, `SGD`) from your file, with a manual switch in the sidebar.
+- **Messy merchant matching:** Strips away payment gateway prefixes (`PAYPAL *`, `SQ *`, `STRIPE*`), reference numbers, dates, and extra labels, then groups similar names together so charges from the same service are never split apart.
+- **Timing, price rises, and quirks:** Spots weekly, monthly, quarterly, and annual subscriptions, tolerates the occasional missed payment or brief pause, separates accidental 48-hour double charges, and flags both sudden price hikes and bills that creep steadily upwards.
+- **Live `Cancel?` simulator and calendar reminders:** Tick `Cancel?` beside any service to see your monthly, yearly, and 3-year savings update live, then export a clean CSV or a calendar file (`.ics`) with 3-day advance renewal reminders.
+- **Optional AI helpers:** Everything above works completely offline. If you opt in, Gemini groups your services by purpose to spot overlapping plans (such as paying for two cloud storage providers), writes a plain-English summary with cancellation tips, and answers follow-up questions using exact figures calculated by Python code.
+- **Privacy by design:** Your CSV is processed strictly in memory and never saved to disk. Optional AI features only ever see the summarised list of detected service names and totals, never your raw bank rows or dates.
 
-## Supported CSV Formats
+## Accuracy check (`eval/benchmark.py`)
 
-Upload a CSV with a header row in either layout (common column aliases such as `Transaction Date` or `Merchant` are mapped automatically):
+To make sure every change genuinely improved results, the detector is tested against 20 realistic synthetic statements covering 180 tricky subscriptions (including unfamiliar merchant names, sudden price rises, creeping bills, paused plans, double charges, and everyday coffee or grocery noise):
 
-| Layout | Required Columns | Convention |
+| Benchmark check (20 test statements) | First version | Current version |
+| :--- | ---: | ---: |
+| Overall subscription accuracy | 62.2% | **99.5%** |
+| Price hike and creep accuracy | 53.7% | **99.2%** |
+| Forgotten trial accuracy | 0.0% | **100.0%** |
+| Unfamiliar merchant names caught | 20.0% | **100.0%** |
+| Slowly creeping bills caught | 5.0% | **100.0%** |
+| Typical processing time per statement | 46 ms | **47 ms** |
+
+## Supported CSV formats
+
+Upload any CSV with a header row in either of these layouts (common column names such as `Transaction Date`, `Merchant`, or `Narration` are recognised automatically):
+
+| Layout | Required columns | How amounts are read |
 | :--- | :--- | :--- |
-| Single signed amount | `Date`, `Description`, `Amount` | Debits negative, credits positive (credits are dropped) |
-| Split debit / credit | `Date`, `Description`, `Debit`, `Credit` | Positive values in `Debit` are kept; `Credit` rows are dropped |
+| Single amount column | `Date`, `Description`, `Amount` | Expenses negative, refunds and deposits positive (refunds are ignored) |
+| Separate debit and credit columns | `Date`, `Description`, `Debit`, `Credit` | Positive entries in `Debit` are kept; `Credit` rows are ignored |
 
-## Project Structure
+## Project layout
 
 ```text
 subscription-leak-finder/
-├── .github/workflows/ci.yml   # Runs pytest + benchmark F1 >= 0.90 gate
-├── api/main.py                # FastAPI service (GET /health, POST /v2/analyze)
+├── .github/workflows/ci.yml   # Automated GitHub checks on every push
+├── api/main.py                # Optional web API (FastAPI) for programmatic use
 ├── eval/
-│   ├── benchmark.py           # Ground-truth evaluation suite
-│   └── v1_baseline.json       # Saved v1 baseline for delta comparisons
-├── tests/test_detector.py     # Unit and end-to-end pytest suite
-├── app.py                     # Thin Streamlit UI, Plotly charts, CSV export
-├── detector.py                # Detection orchestrator
-├── entity_resolution.py       # Processor stripping + TF-IDF/token clustering
-├── time_series.py             # Periodicity, SSE changepoints, OLS creep, duplicates
-├── llm_helper.py              # Gemini summary, overlap optimizer, tool-calling copilot
-├── loader.py                  # Multi-layout CSV parser and cleaner
-├── sample_data.py             # 12-month synthetic bank statement generator
-├── Dockerfile
+│   ├── benchmark.py           # 20-statement accuracy test suite
+│   └── v1_baseline.json       # Saved first-version results for comparison
+├── tests/test_detector.py     # Automated unit tests
+├── app.py                     # Streamlit web interface, charts, and exports
+├── detector.py                # Coordinates merchant grouping and pattern checks
+├── entity_resolution.py       # Cleans and groups messy merchant names
+├── time_series.py             # Checks billing rhythms, price rises, creep, and duplicates
+├── llm_helper.py              # Optional Gemini summaries, overlap checks, and Q&A
+├── loader.py                  # Reads CSV layouts and detects currency
+├── sample_data.py             # Builds realistic 12-month synthetic statements
+├── Dockerfile                 # Container setup for the web API
 ├── requirements.txt
 └── README.md
 ```
 
-## Quickstart
+## Running locally
 
-### Streamlit Web App
+### Web app (Streamlit)
 
 ```bash
 python3 -m venv .venv
@@ -76,14 +76,14 @@ pip install -r requirements.txt
 python -m streamlit run app.py
 ```
 
-To enable live Gemini features locally, add `GEMINI_API_KEY = "your-key"` to `.streamlit/secrets.toml` (gitignored) or export `GEMINI_API_KEY` in your shell. All features also run offline via deterministic fallbacks when no key is set.
+To enable the optional Gemini features locally, add `GEMINI_API_KEY = "your-key"` to `.streamlit/secrets.toml` (kept out of Git) or set `GEMINI_API_KEY` in your terminal. If no key is set, the app still works offline using built-in fallbacks.
 
-### FastAPI Service & Docker
+### Web API and Docker (optional)
 
 ```bash
 pip install fastapi uvicorn python-multipart
 uvicorn api.main:app --reload --port 8000
-# Interactive Swagger UI: http://localhost:8000/docs
+# Try it in your browser at http://localhost:8000/docs
 ```
 
 ```bash
@@ -91,16 +91,16 @@ docker build -t subscription-leak-finder .
 docker run -p 8000:8000 subscription-leak-finder
 ```
 
-### Tests & Benchmark
+### Running the tests and accuracy check
 
 ```bash
 python -m pytest -v
 PYTHONPATH=. python eval/benchmark.py --runs 20 --compare eval/v1_baseline.json --min-f1 0.90
 ```
 
-## AI-Assistance & Third-Party Disclosure
+## AI-assistance and third-party disclosure
 
-- **Open-source libraries:** `streamlit`, `pandas`, `numpy`, `plotly`, `rapidfuzz`, `faker`, `pytest`, `google-genai`, `fastapi`, `uvicorn`, and `pydantic`.
-- **AI models used in-app:** Google Gemini (`gemini-3.5-flash-lite`) via the `google-genai` SDK for opt-in plain-language summaries, structured JSON category overlap classification, and tool-calling Q&A over deterministic Python calculators.
-- **Synthetic data:** All sample and benchmark bank statements are synthetically generated (`sample_data.py`, `eval/benchmark.py`)—no real bank statements or personal financial data are stored or included.
-- **Development assistance:** Gemini was used to assist with architecture scaffolding, test/benchmark generation, and documentation review; all code, benchmarks, and deployments were verified locally and in CI.
+- **Open-source tools:** Python, Streamlit, pandas, NumPy, Plotly, RapidFuzz, Faker, pytest, FastAPI, Pydantic, Uvicorn, Docker, and GitHub Actions.
+- **In-app AI model:** Google Gemini (`gemini-3.5-flash-lite`) via the official Google GenAI SDK for optional summaries, category overlap grouping, and interactive Q&A backed by ordinary Python calculations.
+- **Data:** All sample and test bank statements are synthetically generated by `sample_data.py` and `eval/benchmark.py`; no real bank data is stored or included.
+- **Development assistance:** Gemini assisted with code scaffolding, test design, and documentation review; all logic, accuracy checks, automated tests, and deployments were run and verified locally.
