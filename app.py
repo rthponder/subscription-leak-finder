@@ -3,13 +3,15 @@
 Keeps all parsing and detection logic in loader.py and detector.py, and optional
 LLM features (summary, category overlap optimizer, tool-calling Q&A copilot) in
 llm_helper.py. Supports multi-currency auto-detection (USD, INR, EUR, GBP, CAD,
-AUD, JPY, SGD) with a sidebar override.
+AUD, JPY, SGD), an interactive Cancel? what-if savings simulator, and 1-click
+.ics calendar renewal reminders.
 """
 
 from __future__ import annotations
 
 import io
 import os
+from datetime import date, timedelta
 
 import pandas as pd
 import plotly.express as px
@@ -35,6 +37,13 @@ st.set_page_config(
     layout="wide",
 )
 
+_CYCLE_DAYS: dict[str, int] = {
+    "weekly": 7,
+    "monthly": 30,
+    "quarterly": 90,
+    "annual": 365,
+}
+
 
 def _get_api_key(sidebar_key: str) -> str:
     """Resolve Gemini API key from sidebar override, Streamlit secrets, or environment."""
@@ -47,6 +56,68 @@ def _get_api_key(sidebar_key: str) -> str:
     except Exception:
         pass
     return os.environ.get("GEMINI_API_KEY", "").strip()
+
+
+def _next_renewal_date(finding: SubscriptionFinding, today: date | None = None) -> date:
+    """Predict the next upcoming billing date from last_charge_date and cycle length."""
+    step = _CYCLE_DAYS.get(finding.cycle, 30)
+    nxt = finding.last_charge_date + timedelta(days=step)
+    anchor = today or date.today()
+    while nxt < anchor:
+        nxt += timedelta(days=step)
+    return nxt
+
+
+def _build_renewal_ics(
+    findings: list[SubscriptionFinding],
+    sym: str,
+    today: date | None = None,
+) -> str:
+    """Build an RFC 5545 .ics calendar file with 3-day-before renewal alarms."""
+    lines = [
+        "BEGIN:VCALENDAR",
+        "VERSION:2.0",
+        "PRODID:-//Subscription Leak Finder//Renewal Alerts//EN",
+        "CALSCALE:GREGORIAN",
+    ]
+    stamp = (today or date.today()).strftime("%Y%m%dT090000Z")
+
+    for idx, f in enumerate(findings):
+        renewal = _next_renewal_date(f, today=today)
+        dt_start = renewal.strftime("%Y%m%d")
+        dt_end = (renewal + timedelta(days=1)).strftime("%Y%m%d")
+        uid = f"sub-leak-{idx}-{dt_start}@subscription-leak-finder"
+        flags: list[str] = []
+        if f.price_hike:
+            flags.append("Price hike flagged")
+        if f.forgotten_trial:
+            flags.append("Likely forgotten trial")
+        flag_note = f" ({'; '.join(flags)})" if flags else ""
+        summary = f"Renewal: {f.merchant} ({sym}{f.latest_amount:,.2f})"
+        desc = (
+            f"Projected {f.cycle} renewal for {f.merchant}: {sym}{f.latest_amount:,.2f} "
+            f"({sym}{f.yearly_cost:,.2f}/yr){flag_note}. Review or cancel before renewal."
+        )
+        lines.extend(
+            [
+                "BEGIN:VEVENT",
+                f"UID:{uid}",
+                f"DTSTAMP:{stamp}",
+                f"DTSTART;VALUE=DATE:{dt_start}",
+                f"DTEND;VALUE=DATE:{dt_end}",
+                f"SUMMARY:{summary}",
+                f"DESCRIPTION:{desc}",
+                "BEGIN:VALARM",
+                "ACTION:DISPLAY",
+                "TRIGGER:-P3D",
+                f"DESCRIPTION:Upcoming renewal in 3 days: {f.merchant} ({sym}{f.latest_amount:,.2f})",
+                "END:VALARM",
+                "END:VEVENT",
+            ]
+        )
+
+    lines.append("END:VCALENDAR")
+    return "\r\n".join(lines) + "\r\n"
 
 
 def _status_badge(finding: SubscriptionFinding, sym: str) -> str:
@@ -79,12 +150,14 @@ def _findings_to_dataframe(findings: list[SubscriptionFinding], sym: str) -> pd.
     for f in findings:
         rows.append(
             {
+                "Cancel?": bool(f.price_hike or f.forgotten_trial),
                 "Merchant": f.merchant,
                 "Status": _status_badge(f, sym),
                 "Cycle": f.cycle.capitalize(),
                 f"Latest Charge ({sym})": f.latest_amount,
                 f"Monthly Cost ({sym})": f.monthly_cost,
                 f"Yearly Cost ({sym})": f.yearly_cost,
+                "Next Renewal": _next_renewal_date(f).isoformat(),
                 "Confidence": f"{int(round(f.confidence_score * 100))}%",
                 "Charges": f.charge_count,
                 "First Charge": f.first_charge_date.isoformat(),
@@ -416,30 +489,72 @@ def main() -> None:
 
     table_df = _findings_to_dataframe(findings, sym)
 
-    # Chart & table
+    # Chart
     _render_chart(table_df, sym)
 
-    st.subheader("Detected Subscriptions")
+    # Interactive What-If Cancellation Table + Renewal Radar
+    st.subheader("Detected Subscriptions & What-If Cancellation Simulator")
+    st.caption(
+        "Tick **Cancel?** on any row to simulate savings live (flagged hikes & trials are pre-selected)."
+    )
     display_df = table_df.drop(columns=["Category"])
-    st.dataframe(
+    readonly_cols = [c for c in display_df.columns if c != "Cancel?"]
+    edited_df = st.data_editor(
         display_df,
         use_container_width=True,
         hide_index=True,
+        disabled=readonly_cols,
         column_config={
+            "Cancel?": st.column_config.CheckboxColumn("Cancel?", help="Select to simulate cancelling"),
             f"Latest Charge ({sym})": st.column_config.NumberColumn(format=f"{sym}%.2f"),
             f"Monthly Cost ({sym})": st.column_config.NumberColumn(format=f"{sym}%.2f"),
             f"Yearly Cost ({sym})": st.column_config.NumberColumn(format=f"{sym}%.2f"),
         },
+        key=f"sub_editor_{currency_code}_{len(findings)}",
     )
 
-    # Export findings to CSV
-    csv_bytes = display_df.to_csv(index=False).encode("utf-8")
-    st.download_button(
-        label="Export findings to CSV",
-        data=csv_bytes,
-        file_name="subscription_leak_findings.csv",
-        mime="text/csv",
+    selected_mask = edited_df["Cancel?"].astype(bool)
+    selected_monthly = float(edited_df.loc[selected_mask, f"Monthly Cost ({sym})"].sum())
+    selected_yearly = float(edited_df.loc[selected_mask, f"Yearly Cost ({sym})"].sum())
+    selected_count = int(selected_mask.sum())
+
+    s1, s2, s3 = st.columns(3)
+    s1.metric("Selected to Cancel", f"{selected_count} of {len(findings)}")
+    s2.metric(
+        "Simulated Yearly Savings",
+        f"{sym}{selected_yearly:,.2f}/yr",
+        delta=f"{sym}{selected_monthly:,.2f}/mo",
+        delta_color="off",
     )
+    s3.metric("3-Year Cumulative Savings", f"{sym}{selected_yearly * 3:,.2f}")
+
+    # Export findings (CSV) + Renewal Alerts (.ics)
+    exp_col1, exp_col2 = st.columns(2)
+    with exp_col1:
+        csv_bytes = edited_df.drop(columns=["Cancel?"]).to_csv(index=False).encode("utf-8")
+        st.download_button(
+            label="Export findings to CSV",
+            data=csv_bytes,
+            file_name="subscription_leak_findings.csv",
+            mime="text/csv",
+            use_container_width=True,
+        )
+    with exp_col2:
+        selected_findings = [f for f, keep in zip(findings, selected_mask.tolist()) if keep]
+        ics_targets = selected_findings or findings
+        ics_label = (
+            f"Download renewal alerts (.ics) for {len(selected_findings)} selected"
+            if selected_findings
+            else f"Download renewal alerts (.ics) for all {len(findings)}"
+        )
+        ics_bytes = _build_renewal_ics(ics_targets, sym).encode("utf-8")
+        st.download_button(
+            label=ics_label,
+            data=ics_bytes,
+            file_name="subscription_renewal_alerts.ics",
+            mime="text/calendar",
+            use_container_width=True,
+        )
 
     findings_key = (
         currency_code,
