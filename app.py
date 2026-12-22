@@ -1,8 +1,8 @@
 """Streamlit UI for Subscription Leak Finder.
 
 Keeps all parsing and detection logic in loader.py and detector.py, and optional
-LLM summary generation in llm_helper.py. All uploaded data is processed strictly
-in-session and never stored.
+LLM features (summary + category overlap optimizer) in llm_helper.py.
+All uploaded data is processed strictly in-session and never stored.
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ from detector import (
     detect_subscriptions,
     summarize_findings,
 )
-from llm_helper import generate_summary_and_tips
+from llm_helper import analyze_category_overlaps, generate_summary_and_tips
 from loader import StatementLoadError, load_transactions
 from sample_data import generate_sample_dataframe
 
@@ -32,7 +32,7 @@ st.set_page_config(
 
 
 def _get_api_key(sidebar_key: str) -> str:
-    """Resolve Gemini API key from sidebar input, Streamlit secrets, or environment."""
+    """Resolve Gemini API key from sidebar override, Streamlit secrets, or environment."""
     if sidebar_key.strip():
         return sidebar_key.strip()
     try:
@@ -46,16 +46,22 @@ def _get_api_key(sidebar_key: str) -> str:
 
 def _status_badge(finding: SubscriptionFinding) -> str:
     badges: list[str] = []
-    if finding.price_hike and finding.old_price is not None and finding.new_price is not None:
+    if finding.usage_creep and finding.old_price is not None and finding.new_price is not None:
+        badges.append(f"📊 Usage creep (${finding.old_price:.2f} → ${finding.new_price:.2f})")
+    elif finding.price_hike and finding.old_price is not None and finding.new_price is not None:
         badges.append(f"📈 Price hike (${finding.old_price:.2f} → ${finding.new_price:.2f})")
     if finding.forgotten_trial:
         badges.append("🧪 Likely trial")
+    if finding.duplicate_charges > 0:
+        badges.append(f"🔁 {finding.duplicate_charges} duplicate charge")
     if finding.confidence == "low":
         badges.append("⚠️ Low confidence (annual)")
     return " · ".join(badges) if badges else "✅ Steady"
 
 
 def _status_category(finding: SubscriptionFinding) -> str:
+    if finding.usage_creep:
+        return "Usage creep"
     if finding.price_hike:
         return "Price hike"
     if finding.forgotten_trial:
@@ -74,6 +80,7 @@ def _findings_to_dataframe(findings: list[SubscriptionFinding]) -> pd.DataFrame:
                 "Latest Charge ($)": f.latest_amount,
                 "Monthly Cost ($)": f.monthly_cost,
                 "Yearly Cost ($)": f.yearly_cost,
+                "Confidence": f"{int(round(f.confidence_score * 100))}%",
                 "Charges": f.charge_count,
                 "First Charge": f.first_charge_date.isoformat(),
                 "Last Charge": f.last_charge_date.isoformat(),
@@ -94,6 +101,7 @@ def _render_chart(table_df: pd.DataFrame) -> None:
         text=chart_df["Yearly Cost ($)"].map(lambda v: f"${v:,.2f}"),
         color_discrete_map={
             "Price hike": "#E5534B",
+            "Usage creep": "#D946EF",
             "Likely trial": "#F59E0B",
             "Steady": "#3B82F6",
         },
@@ -110,16 +118,84 @@ def _render_chart(table_df: pd.DataFrame) -> None:
     st.plotly_chart(fig, use_container_width=True)
 
 
+def _render_overlap_section(
+    findings: list[SubscriptionFinding],
+    findings_key: tuple[object, ...],
+    sidebar_api_key: str,
+) -> None:
+    st.divider()
+    st.subheader("🧩 Category Overlap & Bundle Optimizer")
+    st.caption(
+        "Classifies subscriptions by function via Gemini structured JSON, flags overlapping "
+        "services (e.g. multiple cloud storage or streaming plans), and computes deterministic consolidation savings."
+    )
+
+    if st.button("Analyze category overlaps & bundle savings"):
+        api_key = _get_api_key(sidebar_api_key)
+        with st.spinner("Classifying subscriptions and checking for overlaps..."):
+            result, used_llm, warning = analyze_category_overlaps(
+                findings,
+                api_key=api_key,
+            )
+        st.session_state["overlap_key"] = findings_key
+        st.session_state["overlap_result"] = (result, used_llm, warning)
+
+    if st.session_state.get("overlap_key") != findings_key:
+        return
+
+    result, used_llm, warning = st.session_state["overlap_result"]
+    if warning:
+        st.caption(f"ℹ️ {warning}")
+
+    overlaps = result["overlaps"]
+    cat_totals = result["category_totals"]
+    total_savings = result["total_consolidation_savings"]
+
+    col_left, col_right = st.columns([1.2, 1.3])
+    with col_left:
+        if cat_totals:
+            cat_df = pd.DataFrame(cat_totals)
+            fig = px.pie(
+                cat_df,
+                names="label",
+                values="yearly_cost",
+                hole=0.45,
+                title="Yearly Spend by Category",
+            )
+            fig.update_traces(textposition="inside", textinfo="percent+label")
+            fig.update_layout(margin=dict(l=10, r=10, t=45, b=10), showlegend=False, height=320)
+            st.plotly_chart(fig, use_container_width=True)
+
+    with col_right:
+        if overlaps:
+            st.metric(
+                "Estimated Consolidation Savings",
+                f"${total_savings:,.2f}/yr",
+                delta=f"{len(overlaps)} overlapping {'category' if len(overlaps) == 1 else 'categories'}",
+                delta_color="off",
+            )
+            for item in overlaps:
+                merchants_str = " + ".join(item["merchants"])
+                st.warning(
+                    f"**{item['label']} overlap:** {merchants_str} "
+                    f"(${item['combined_yearly_cost']:,.2f}/yr combined · "
+                    f"save ~${item['estimated_savings']:,.2f}/yr)\n\n"
+                    f"{item['recommendation']}"
+                )
+        else:
+            st.success("No redundant category overlaps detected across your active subscriptions.")
+
+
 def main() -> None:
     st.title("💸 Subscription Leak Finder")
     st.caption(
         "Upload a bank statement CSV to uncover recurring subscriptions, silent price hikes, "
-        "and forgotten trials."
+        "usage creep, forgotten trials, and overlapping bundles."
     )
     st.info(
         "**Privacy note:** All CSV parsing and subscription detection run strictly in-session "
-        "in memory—nothing is stored. The optional AI summary sends only aggregated subscription "
-        "names and totals (never your raw statement) when you click to generate it."
+        "in memory—nothing is stored. Optional AI features send only aggregated subscription "
+        "names and totals (never your raw statement) when you click to run them."
     )
 
     # Sidebar controls
@@ -135,12 +211,12 @@ def main() -> None:
             placeholder="e.g. gym, parking",
         )
         st.divider()
-        st.subheader("AI Summary (Optional)")
-        sidebar_api_key = st.text_input(
-            "Gemini API key",
-            type="password",
-            help="Optional override. Leave blank if GEMINI_API_KEY is already set in secrets or environment.",
-        )
+        with st.expander("Use your own API key (optional)"):
+            sidebar_api_key = st.text_input(
+                "Gemini API key",
+                type="password",
+                help="Leave blank to use the app's configured default key.",
+            )
         st.divider()
         st.markdown(
             "**Supported CSV layouts**\n"
@@ -149,7 +225,7 @@ def main() -> None:
         )
 
     # Input section: upload or one-click sample data
-    col_upload, col_sample = st.columns([3, 1], vertical_alignment="bottom")
+    col_upload, col_sample = st.columns([3, 1])
     with col_upload:
         uploaded = st.file_uploader(
             "Upload bank statement CSV",
@@ -160,7 +236,6 @@ def main() -> None:
         if st.button("Load sample data", type="primary", use_container_width=True):
             st.session_state["use_sample"] = True
 
-    # If the user uploads a file, prefer it over sample mode
     if uploaded is not None:
         st.session_state["use_sample"] = False
 
@@ -233,11 +308,11 @@ def main() -> None:
         with alert_cols[0]:
             if hikes:
                 lines = [
-                    f"- **{f.merchant}**: ${f.old_price:.2f} → ${f.new_price:.2f} ({f.cycle})"
+                    f"- **{f.merchant}**: ${f.old_price:.2f} → ${f.new_price:.2f} ({'usage creep' if f.usage_creep else f.cycle})"
                     for f in hikes
                     if f.old_price is not None and f.new_price is not None
                 ]
-                st.error("**Price hikes detected**\n" + "\n".join(lines))
+                st.error("**Price hikes & creep detected**\n" + "\n".join(lines))
         with alert_cols[1]:
             if trials:
                 lines = [
@@ -273,6 +348,11 @@ def main() -> None:
         mime="text/csv",
     )
 
+    findings_key = tuple((f.merchant, f.latest_amount, f.price_hike, f.forgotten_trial) for f in findings)
+
+    # Semantic Category Overlap & Bundle Optimizer
+    _render_overlap_section(findings, findings_key, sidebar_api_key)
+
     # Optional AI summary & cancellation tips
     st.divider()
     st.subheader("✨ Plain-Language Summary & Cancellation Tips")
@@ -280,7 +360,6 @@ def main() -> None:
         "Opt-in: only the detected subscription names, cycles, and amounts above are sent to Gemini—never raw bank rows."
     )
 
-    findings_key = tuple((f.merchant, f.latest_amount, f.price_hike, f.forgotten_trial) for f in findings)
     if st.button("Generate AI summary & tips"):
         api_key = _get_api_key(sidebar_api_key)
         with st.spinner("Generating summary and cancellation tips..."):
