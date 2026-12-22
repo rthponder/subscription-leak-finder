@@ -4,6 +4,9 @@ Supports two bank CSV layouts:
 1. Single signed amount column: Date, Description, Amount (negative = debit, positive = credit)
 2. Separate debit and credit columns: Date, Description, Debit, Credit
 
+Also auto-detects the statement currency (USD, INR, EUR, GBP, CAD, AUD, JPY, SGD)
+from an explicit Currency column, column headers, or currency symbols in amount cells.
+
 Returns a clean DataFrame with standardized columns:
     date (datetime64[ns]), description (str), amount (float, positive debits only)
 """
@@ -15,6 +18,17 @@ from pathlib import Path
 from typing import IO, Any
 
 import pandas as pd
+
+CURRENCY_SYMBOLS: dict[str, str] = {
+    "USD": "$",
+    "INR": "₹",
+    "EUR": "€",
+    "GBP": "£",
+    "CAD": "C$",
+    "AUD": "A$",
+    "JPY": "¥",
+    "SGD": "S$",
+}
 
 _DATE_ALIASES = {
     "date",
@@ -56,8 +70,15 @@ _CREDIT_ALIASES = {
     "inflow",
     "credit amount",
 }
+_CURRENCY_COL_ALIASES = {
+    "currency",
+    "curr",
+    "ccy",
+    "currency code",
+}
 
 _CURRENCY_RE = re.compile(r"[^\d.\-+()]")
+_HEADER_PARENS_RE = re.compile(r"\s*\([^)]*\)\s*")
 
 
 class StatementLoadError(ValueError):
@@ -69,11 +90,57 @@ def _find_column(columns: list[str], aliases: set[str]) -> str | None:
     for alias in aliases:
         if alias in normalized:
             return normalized[alias]
+    # Also match headers with currency units in parentheses, e.g. "Amount (INR)" or "Debit (₹)"
+    for col in columns:
+        stripped = _HEADER_PARENS_RE.sub(" ", col).strip().lower()
+        if stripped in aliases:
+            return col
     return None
 
 
+def detect_currency(raw: pd.DataFrame) -> str:
+    """Auto-detect ISO currency code from Currency column, headers, or amount symbols.
+
+    Falls back to 'USD' when the CSV contains plain unprefixed numbers.
+    """
+    cols = list(raw.columns)
+
+    # 1. Explicit Currency column
+    curr_col = _find_column(cols, _CURRENCY_COL_ALIASES)
+    if curr_col is not None:
+        vals = raw[curr_col].dropna().astype(str).str.strip().str.upper()
+        for code in vals.value_counts().index:
+            if code in CURRENCY_SYMBOLS:
+                return code
+
+    # 2. Check headers + sample amount/debit cell text for symbols or ISO codes
+    probe_chunks = [str(c) for c in cols]
+    for col in cols:
+        if not pd.api.types.is_numeric_dtype(raw[col]):
+            sample_vals = raw[col].dropna().astype(str).head(40).tolist()
+            probe_chunks.extend(sample_vals)
+    blob = " ".join(probe_chunks)
+
+    # Symbol checks (ordered so multi-char symbols like C$/A$/S$ match before $)
+    symbol_patterns: list[tuple[str, str]] = [
+        (r"₹|\bINR\b|\bRs\.?\s*\d", "INR"),
+        (r"€|\bEUR\b", "EUR"),
+        (r"£|\bGBP\b", "GBP"),
+        (r"¥|\bJPY\b", "JPY"),
+        (r"C\$|\bCAD\b", "CAD"),
+        (r"A\$|\bAUD\b", "AUD"),
+        (r"S\$|\bSGD\b", "SGD"),
+        (r"\$|\bUSD\b", "USD"),
+    ]
+    for pattern, code in symbol_patterns:
+        if re.search(pattern, blob, re.IGNORECASE):
+            return code
+
+    return "USD"
+
+
 def _parse_money(series: pd.Series) -> pd.Series:
-    """Parse messy currency strings (e.g. '$1,234.50', '(15.49)') into floats."""
+    """Parse messy currency strings (e.g. '₹1,234.50', '($15.49)') into floats."""
     if pd.api.types.is_numeric_dtype(series):
         return pd.to_numeric(series, errors="coerce")
 
@@ -83,6 +150,8 @@ def _parse_money(series: pd.Series) -> pd.Series:
         s = str(val).strip()
         if not s or s in {"-", "--", "N/A", "n/a"}:
             return None
+        # Remove leading 'Rs.' before stripping non-numeric characters so the dot isn't kept
+        s = re.sub(r"\bRs\.?\s*", "", s, flags=re.IGNORECASE)
         s = _CURRENCY_RE.sub("", s)
         if s.startswith("(") and s.endswith(")"):
             s = "-" + s[1:-1]
@@ -94,20 +163,11 @@ def _parse_money(series: pd.Series) -> pd.Series:
     return series.map(_clean_val).astype("float64")
 
 
-def load_transactions(source: str | Path | IO[Any]) -> pd.DataFrame:
-    """Load, validate, and clean a bank statement CSV.
-
-    Args:
-        source: File path or file-like object (e.g., Streamlit UploadedFile).
+def load_transactions_with_meta(source: str | Path | IO[Any]) -> tuple[pd.DataFrame, str]:
+    """Load, validate, and clean a bank statement CSV, also returning detected currency code.
 
     Returns:
-        Clean DataFrame with columns ['date', 'description', 'amount'], where:
-        - date is parsed datetime64[ns]
-        - description is stripped non-empty string
-        - amount is positive float (credits, refunds, and zero rows removed)
-
-    Raises:
-        StatementLoadError: If the file is empty, unreadable, or missing required columns.
+        (clean_df, currency_code) e.g. (df, "INR")
     """
     try:
         raw = pd.read_csv(source)
@@ -118,6 +178,8 @@ def load_transactions(source: str | Path | IO[Any]) -> pd.DataFrame:
 
     if raw.empty:
         raise StatementLoadError("The uploaded CSV file has no transaction rows.")
+
+    currency_code = detect_currency(raw)
 
     cols = list(raw.columns)
     date_col = _find_column(cols, _DATE_ALIASES)
@@ -143,13 +205,10 @@ def load_transactions(source: str | Path | IO[Any]) -> pd.DataFrame:
     if has_split:
         debits = _parse_money(raw[debit_col]).abs()
         credits = _parse_money(raw[credit_col]).abs()
-        # Keep rows that represent a positive debit and are not credits
         is_debit = debits.notna() & (debits > 0) & (credits.isna() | (credits == 0))
         amounts = debits.where(is_debit)
     else:
         signed = _parse_money(raw[amount_col])
-        # In signed statements, debits are negative; if all non-zero values are positive
-        # (some card exports omit minus signs for charges), treat positives as debits.
         has_negatives = (signed < 0).any()
         if has_negatives:
             amounts = (-signed).where(signed < 0)
@@ -174,4 +233,10 @@ def load_transactions(source: str | Path | IO[Any]) -> pd.DataFrame:
             "No valid debit transactions remained after parsing dates and dropping credits."
         )
 
+    return cleaned, currency_code
+
+
+def load_transactions(source: str | Path | IO[Any]) -> pd.DataFrame:
+    """Load, validate, and clean a bank statement CSV (backwards-compatible wrapper)."""
+    cleaned, _ = load_transactions_with_meta(source)
     return cleaned

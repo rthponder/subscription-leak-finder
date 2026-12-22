@@ -2,7 +2,8 @@
 
 Keeps all parsing and detection logic in loader.py and detector.py, and optional
 LLM features (summary, category overlap optimizer, tool-calling Q&A copilot) in
-llm_helper.py. All uploaded data is processed strictly in-session and never stored.
+llm_helper.py. Supports multi-currency auto-detection (USD, INR, EUR, GBP, CAD,
+AUD, JPY, SGD) with a sidebar override.
 """
 
 from __future__ import annotations
@@ -25,7 +26,7 @@ from llm_helper import (
     ask_subscription_copilot,
     generate_summary_and_tips,
 )
-from loader import StatementLoadError, load_transactions
+from loader import CURRENCY_SYMBOLS, StatementLoadError, load_transactions_with_meta
 from sample_data import generate_sample_dataframe
 
 st.set_page_config(
@@ -48,12 +49,12 @@ def _get_api_key(sidebar_key: str) -> str:
     return os.environ.get("GEMINI_API_KEY", "").strip()
 
 
-def _status_badge(finding: SubscriptionFinding) -> str:
+def _status_badge(finding: SubscriptionFinding, sym: str) -> str:
     badges: list[str] = []
     if finding.usage_creep and finding.old_price is not None and finding.new_price is not None:
-        badges.append(f"📊 Usage creep (${finding.old_price:.2f} → ${finding.new_price:.2f})")
+        badges.append(f"📊 Usage creep ({sym}{finding.old_price:,.2f} → {sym}{finding.new_price:,.2f})")
     elif finding.price_hike and finding.old_price is not None and finding.new_price is not None:
-        badges.append(f"📈 Price hike (${finding.old_price:.2f} → ${finding.new_price:.2f})")
+        badges.append(f"📈 Price hike ({sym}{finding.old_price:,.2f} → {sym}{finding.new_price:,.2f})")
     if finding.forgotten_trial:
         badges.append("🧪 Likely trial")
     if finding.duplicate_charges > 0:
@@ -73,17 +74,17 @@ def _status_category(finding: SubscriptionFinding) -> str:
     return "Steady"
 
 
-def _findings_to_dataframe(findings: list[SubscriptionFinding]) -> pd.DataFrame:
+def _findings_to_dataframe(findings: list[SubscriptionFinding], sym: str) -> pd.DataFrame:
     rows = []
     for f in findings:
         rows.append(
             {
                 "Merchant": f.merchant,
-                "Status": _status_badge(f),
+                "Status": _status_badge(f, sym),
                 "Cycle": f.cycle.capitalize(),
-                "Latest Charge ($)": f.latest_amount,
-                "Monthly Cost ($)": f.monthly_cost,
-                "Yearly Cost ($)": f.yearly_cost,
+                f"Latest Charge ({sym})": f.latest_amount,
+                f"Monthly Cost ({sym})": f.monthly_cost,
+                f"Yearly Cost ({sym})": f.yearly_cost,
                 "Confidence": f"{int(round(f.confidence_score * 100))}%",
                 "Charges": f.charge_count,
                 "First Charge": f.first_charge_date.isoformat(),
@@ -94,22 +95,23 @@ def _findings_to_dataframe(findings: list[SubscriptionFinding]) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def _render_chart(table_df: pd.DataFrame) -> None:
-    chart_df = table_df.sort_values("Yearly Cost ($)", ascending=True)
+def _render_chart(table_df: pd.DataFrame, sym: str) -> None:
+    yearly_col = f"Yearly Cost ({sym})"
+    chart_df = table_df.sort_values(yearly_col, ascending=True)
     fig = px.bar(
         chart_df,
-        x="Yearly Cost ($)",
+        x=yearly_col,
         y="Merchant",
         color="Category",
         orientation="h",
-        text=chart_df["Yearly Cost ($)"].map(lambda v: f"${v:,.2f}"),
+        text=chart_df[yearly_col].map(lambda v: f"{sym}{v:,.2f}"),
         color_discrete_map={
             "Price hike": "#E5534B",
             "Usage creep": "#D946EF",
             "Likely trial": "#F59E0B",
             "Steady": "#3B82F6",
         },
-        labels={"Yearly Cost ($)": "Projected Yearly Cost ($)", "Merchant": ""},
+        labels={yearly_col: f"Projected Yearly Cost ({sym})", "Merchant": ""},
         title="Projected Yearly Cost by Subscription",
     )
     fig.update_traces(textposition="outside", cliponaxis=False)
@@ -126,6 +128,8 @@ def _render_overlap_section(
     findings: list[SubscriptionFinding],
     findings_key: tuple[object, ...],
     sidebar_api_key: str,
+    currency_code: str,
+    sym: str,
 ) -> None:
     st.divider()
     st.subheader("🧩 Category Overlap & Bundle Optimizer")
@@ -140,6 +144,8 @@ def _render_overlap_section(
             result, used_llm, warning = analyze_category_overlaps(
                 findings,
                 api_key=api_key,
+                currency_code=currency_code,
+                currency_symbol=sym,
             )
         st.session_state["overlap_key"] = findings_key
         st.session_state["overlap_result"] = (result, used_llm, warning)
@@ -164,7 +170,7 @@ def _render_overlap_section(
                 names="label",
                 values="yearly_cost",
                 hole=0.45,
-                title="Yearly Spend by Category",
+                title=f"Yearly Spend by Category ({currency_code})",
             )
             fig.update_traces(textposition="inside", textinfo="percent+label")
             fig.update_layout(margin=dict(l=10, r=10, t=45, b=10), showlegend=False, height=320)
@@ -174,7 +180,7 @@ def _render_overlap_section(
         if overlaps:
             st.metric(
                 "Estimated Consolidation Savings",
-                f"${total_savings:,.2f}/yr",
+                f"{sym}{total_savings:,.2f}/yr",
                 delta=f"{len(overlaps)} overlapping {'category' if len(overlaps) == 1 else 'categories'}",
                 delta_color="off",
             )
@@ -182,8 +188,8 @@ def _render_overlap_section(
                 merchants_str = " + ".join(item["merchants"])
                 st.warning(
                     f"**{item['label']} overlap:** {merchants_str} "
-                    f"(${item['combined_yearly_cost']:,.2f}/yr combined · "
-                    f"save ~${item['estimated_savings']:,.2f}/yr)\n\n"
+                    f"({sym}{item['combined_yearly_cost']:,.2f}/yr combined · "
+                    f"save ~{sym}{item['estimated_savings']:,.2f}/yr)\n\n"
                     f"{item['recommendation']}"
                 )
         else:
@@ -195,12 +201,14 @@ def _render_copilot_section(
     summary: dict[str, float | int],
     findings_key: tuple[object, ...],
     sidebar_api_key: str,
+    currency_code: str,
+    sym: str,
 ) -> None:
     st.divider()
     st.subheader("💬 Ask Your Subscription Copilot")
     st.caption(
         "Tool-calling Q&A: Gemini invokes deterministic Python calculators over your detected "
-        "subscriptions (never raw bank rows) so every dollar figure is exact."
+        "subscriptions (never raw bank rows) so every figure is exact."
     )
 
     presets = [
@@ -236,6 +244,8 @@ def _render_copilot_section(
                 findings,
                 summary,
                 api_key=api_key,
+                currency_code=currency_code,
+                currency_symbol=sym,
             )
         st.session_state["copilot_key"] = findings_key
         st.session_state["copilot_result"] = (active_question, answer, tools_called, used_llm, warning)
@@ -265,6 +275,15 @@ def main() -> None:
     # Sidebar controls
     with st.sidebar:
         st.header("Settings")
+        currency_options = ["Auto-detect"] + [
+            f"{code} ({symbol})" for code, symbol in CURRENCY_SYMBOLS.items()
+        ]
+        currency_choice = st.selectbox(
+            "Currency",
+            options=currency_options,
+            index=0,
+            help="Auto-detects from CSV currency columns/symbols, or pick your bank's currency manually.",
+        )
         exclude_essentials = st.checkbox(
             "Ignore rent & utilities",
             value=True,
@@ -304,11 +323,12 @@ def main() -> None:
         st.session_state["use_sample"] = False
 
     clean_df: pd.DataFrame | None = None
+    detected_currency = "USD"
     source_label = ""
 
     if uploaded is not None:
         try:
-            clean_df = load_transactions(uploaded)
+            clean_df, detected_currency = load_transactions_with_meta(uploaded)
             source_label = f"Uploaded file: **{uploaded.name}** ({len(clean_df):,} debit transactions)"
         except StatementLoadError as err:
             st.error(f"Could not process CSV: {err}")
@@ -322,7 +342,7 @@ def main() -> None:
         buf = io.StringIO()
         sample_raw.to_csv(buf, index=False)
         buf.seek(0)
-        clean_df = load_transactions(buf)
+        clean_df, detected_currency = load_transactions_with_meta(buf)
         source_label = f"Sample 12-month synthetic statement ({len(clean_df):,} debit transactions)"
     else:
         st.markdown(
@@ -331,7 +351,14 @@ def main() -> None:
         )
         return
 
-    st.caption(source_label)
+    # Resolve active currency (auto-detected or user sidebar override)
+    if currency_choice == "Auto-detect":
+        currency_code = detected_currency
+    else:
+        currency_code = currency_choice.split(" ")[0]
+    sym = CURRENCY_SYMBOLS.get(currency_code, "$")
+
+    st.caption(f"{source_label} · Currency: **{currency_code} ({sym})**")
 
     # Build ignore list
     ignore_keywords: set[str] = set()
@@ -355,11 +382,11 @@ def main() -> None:
     # Summary card
     m1, m2, m3, m4 = st.columns(4)
     m1.metric("Active Subscriptions", f"{summary['subscription_count']}")
-    m2.metric("Monthly Cost", f"${summary['monthly_cost']:,.2f}")
-    m3.metric("Yearly Cost", f"${summary['yearly_cost']:,.2f}")
+    m2.metric("Monthly Cost", f"{sym}{summary['monthly_cost']:,.2f}")
+    m3.metric("Yearly Cost", f"{sym}{summary['yearly_cost']:,.2f}")
     m4.metric(
         "Potential Yearly Savings",
-        f"${summary['potential_savings']:,.2f}",
+        f"{sym}{summary['potential_savings']:,.2f}",
         delta=f"{summary['price_hike_count']} hike · {summary['trial_count']} trial",
         delta_color="off",
     )
@@ -372,7 +399,8 @@ def main() -> None:
         with alert_cols[0]:
             if hikes:
                 lines = [
-                    f"- **{f.merchant}**: ${f.old_price:.2f} → ${f.new_price:.2f} ({'usage creep' if f.usage_creep else f.cycle})"
+                    f"- **{f.merchant}**: {sym}{f.old_price:,.2f} → {sym}{f.new_price:,.2f} "
+                    f"({'usage creep' if f.usage_creep else f.cycle})"
                     for f in hikes
                     if f.old_price is not None and f.new_price is not None
                 ]
@@ -380,15 +408,16 @@ def main() -> None:
         with alert_cols[1]:
             if trials:
                 lines = [
-                    f"- **{f.merchant}**: now ${f.latest_amount:.2f}/{f.cycle} (started {f.first_charge_date.isoformat()})"
+                    f"- **{f.merchant}**: now {sym}{f.latest_amount:,.2f}/{f.cycle} "
+                    f"(started {f.first_charge_date.isoformat()})"
                     for f in trials
                 ]
                 st.warning("**Likely forgotten trials**\n" + "\n".join(lines))
 
-    table_df = _findings_to_dataframe(findings)
+    table_df = _findings_to_dataframe(findings, sym)
 
     # Chart & table
-    _render_chart(table_df)
+    _render_chart(table_df, sym)
 
     st.subheader("Detected Subscriptions")
     display_df = table_df.drop(columns=["Category"])
@@ -397,9 +426,9 @@ def main() -> None:
         use_container_width=True,
         hide_index=True,
         column_config={
-            "Latest Charge ($)": st.column_config.NumberColumn(format="$%.2f"),
-            "Monthly Cost ($)": st.column_config.NumberColumn(format="$%.2f"),
-            "Yearly Cost ($)": st.column_config.NumberColumn(format="$%.2f"),
+            f"Latest Charge ({sym})": st.column_config.NumberColumn(format=f"{sym}%.2f"),
+            f"Monthly Cost ({sym})": st.column_config.NumberColumn(format=f"{sym}%.2f"),
+            f"Yearly Cost ({sym})": st.column_config.NumberColumn(format=f"{sym}%.2f"),
         },
     )
 
@@ -412,13 +441,16 @@ def main() -> None:
         mime="text/csv",
     )
 
-    findings_key = tuple((f.merchant, f.latest_amount, f.price_hike, f.forgotten_trial) for f in findings)
+    findings_key = (
+        currency_code,
+        tuple((f.merchant, f.latest_amount, f.price_hike, f.forgotten_trial) for f in findings),
+    )
 
     # Semantic Category Overlap & Bundle Optimizer
-    _render_overlap_section(findings, findings_key, sidebar_api_key)
+    _render_overlap_section(findings, findings_key, sidebar_api_key, currency_code, sym)
 
     # Tool-Calling Financial Q&A Copilot
-    _render_copilot_section(findings, summary, findings_key, sidebar_api_key)
+    _render_copilot_section(findings, summary, findings_key, sidebar_api_key, currency_code, sym)
 
     # Optional AI summary & cancellation tips
     st.divider()
@@ -434,6 +466,8 @@ def main() -> None:
                 findings,
                 summary,
                 api_key=api_key,
+                currency_code=currency_code,
+                currency_symbol=sym,
             )
         st.session_state["ai_summary_key"] = findings_key
         st.session_state["ai_summary_result"] = (text, used_llm, warning)

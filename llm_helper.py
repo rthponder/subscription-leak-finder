@@ -109,6 +109,9 @@ def _strip_json_fences(raw_text: str) -> str:
 def build_summary_payload(
     findings: list[SubscriptionFinding],
     summary: dict[str, float | int],
+    *,
+    currency_code: str = "USD",
+    currency_symbol: str = "$",
 ) -> dict[str, object]:
     """Build a minimal, privacy-safe payload with no raw transactions or dates."""
     items = []
@@ -127,6 +130,8 @@ def build_summary_payload(
         items.append(item)
 
     return {
+        "currency": currency_code,
+        "currency_symbol": currency_symbol,
         "subscription_count": summary["subscription_count"],
         "monthly_cost": summary["monthly_cost"],
         "yearly_cost": summary["yearly_cost"],
@@ -139,6 +144,8 @@ def build_summary_payload(
 def build_offline_summary(
     findings: list[SubscriptionFinding],
     summary: dict[str, float | int],
+    *,
+    currency_symbol: str = "$",
 ) -> str:
     """Deterministic plain-language summary used when no API key is configured."""
     if not findings:
@@ -147,19 +154,19 @@ def build_offline_summary(
     top = findings[0]
     parts = [
         f"You have **{summary['subscription_count']} recurring subscriptions** "
-        f"costing **${summary['monthly_cost']:,.2f}/month** "
-        f"(**${summary['yearly_cost']:,.2f}/year**). "
-        f"Your largest recurring expense is **{top.merchant}** at **${top.yearly_cost:,.2f}/year**."
+        f"costing **{currency_symbol}{summary['monthly_cost']:,.2f}/month** "
+        f"(**{currency_symbol}{summary['yearly_cost']:,.2f}/year**). "
+        f"Your largest recurring expense is **{top.merchant}** at **{currency_symbol}{top.yearly_cost:,.2f}/year**."
     ]
 
     hikes = [f for f in findings if f.price_hike and f.old_price is not None and f.new_price is not None]
     if hikes:
-        hike_list = ", ".join(f"{f.merchant} (${f.old_price:.2f} → ${f.new_price:.2f})" for f in hikes)
+        hike_list = ", ".join(f"{f.merchant} ({currency_symbol}{f.old_price:.2f} → {currency_symbol}{f.new_price:.2f})" for f in hikes)
         parts.append(f"**Price hikes to review:** {hike_list}.")
 
     trials = [f for f in findings if f.forgotten_trial]
     if trials:
-        trial_list = ", ".join(f"{f.merchant} (${f.latest_amount:.2f}/{f.cycle})" for f in trials)
+        trial_list = ", ".join(f"{f.merchant} ({currency_symbol}{f.latest_amount:.2f}/{f.cycle})" for f in trials)
         parts.append(f"**Likely forgotten trials:** {trial_list}—check whether you still use these before the next renewal.")
 
     return "\n\n".join(parts)
@@ -171,6 +178,8 @@ def generate_summary_and_tips(
     *,
     api_key: str | None = None,
     model: str = DEFAULT_MODEL,
+    currency_code: str = "USD",
+    currency_symbol: str = "$",
 ) -> tuple[str, bool, str | None]:
     """Generate a plain-language spending summary and cancellation tips via Gemini."""
     if not findings:
@@ -179,26 +188,26 @@ def generate_summary_and_tips(
     resolved_key = (api_key or os.environ.get("GEMINI_API_KEY") or "").strip()
     if not resolved_key:
         return (
-            build_offline_summary(findings, summary),
+            build_offline_summary(findings, summary, currency_symbol=currency_symbol),
             False,
             "No GEMINI_API_KEY configured—showing offline rule-based summary.",
         )
 
     if genai is None:
         return (
-            build_offline_summary(findings, summary),
+            build_offline_summary(findings, summary, currency_symbol=currency_symbol),
             False,
             "google-genai is not installed—showing offline rule-based summary.",
         )
 
-    payload = build_summary_payload(findings, summary)
+    payload = build_summary_payload(findings, summary, currency_code=currency_code, currency_symbol=currency_symbol)
     prompt = (
         "You are a concise personal finance assistant helping a user audit recurring subscriptions.\n"
         "Using ONLY the JSON summary below (do not invent prices, dates, or merchants):\n"
         "1. Write a 2-3 sentence plain-language summary of their recurring spend, calling out any price hikes and likely forgotten trials.\n"
         "2. Give 3 short, practical cancellation or downgrade tips focused on the flagged or highest-cost subscriptions "
         "(e.g., where to cancel, checking for annual/lower tiers, or pausing).\n"
-        "Keep the total response under 180 words in clean Markdown.\n\n"
+        "Format all monetary amounts using " + currency_symbol + " (" + currency_code + "). Keep the total response under 180 words in clean Markdown.\n\n"
         f"Data:\n{json.dumps(payload, indent=2)}"
     )
 
@@ -207,7 +216,7 @@ def generate_summary_and_tips(
         return text, True, None
     except Exception as exc:
         return (
-            build_offline_summary(findings, summary),
+            build_offline_summary(findings, summary, currency_symbol=currency_symbol),
             False,
             f"Could not reach Gemini API ({exc})—showing offline rule-based summary.",
         )
@@ -225,6 +234,8 @@ def _finalize_overlap_result(
     findings: list[SubscriptionFinding],
     merchant_categories: dict[str, str],
     recommendations_by_cat: dict[str, str],
+    *,
+    currency_symbol: str = "$",
 ) -> dict[str, Any]:
     """Deterministically compute category totals, overlaps, and consolidation savings."""
     classified: list[dict[str, Any]] = []
@@ -266,7 +277,7 @@ def _finalize_overlap_result(
         default_rec = (
             f"You pay for {len(sorted_items)} {cat.replace('_', ' ')} services "
             f"({', '.join(i.merchant for i in sorted_items)}). Consolidating into a single "
-            f"plan or annual tier could save ~${est_savings:,.2f}/year."
+            f"plan or annual tier could save ~{currency_symbol}{est_savings:,.2f}/year."
         )
         overlaps.append(
             {
@@ -290,10 +301,14 @@ def _finalize_overlap_result(
     }
 
 
-def build_offline_overlap_analysis(findings: list[SubscriptionFinding]) -> dict[str, Any]:
+def build_offline_overlap_analysis(
+    findings: list[SubscriptionFinding],
+    *,
+    currency_symbol: str = "$",
+) -> dict[str, Any]:
     """Deterministic offline category classification and overlap calculation."""
     cats = {f.merchant: _offline_classify_merchant(f.merchant) for f in findings}
-    return _finalize_overlap_result(findings, cats, {})
+    return _finalize_overlap_result(findings, cats, {}, currency_symbol=currency_symbol)
 
 
 def analyze_category_overlaps(
@@ -301,6 +316,8 @@ def analyze_category_overlaps(
     *,
     api_key: str | None = None,
     model: str = DEFAULT_MODEL,
+    currency_code: str = "USD",
+    currency_symbol: str = "$",
 ) -> tuple[dict[str, Any], bool, str | None]:
     """Classify subscriptions via Gemini structured JSON and compute bundle/overlap savings."""
     if not findings:
@@ -318,14 +335,14 @@ def analyze_category_overlaps(
     resolved_key = (api_key or os.environ.get("GEMINI_API_KEY") or "").strip()
     if not resolved_key:
         return (
-            build_offline_overlap_analysis(findings),
+            build_offline_overlap_analysis(findings, currency_symbol=currency_symbol),
             False,
             "No GEMINI_API_KEY configured—showing offline category overlap analysis.",
         )
 
     if genai is None:
         return (
-            build_offline_overlap_analysis(findings),
+            build_offline_overlap_analysis(findings, currency_symbol=currency_symbol),
             False,
             "google-genai is not installed—showing offline category overlap analysis.",
         )
@@ -363,11 +380,12 @@ def analyze_category_overlaps(
             findings,
             {str(k): str(v) for k, v in raw_cats.items()},
             {str(k).strip().lower(): str(v) for k, v in raw_recs.items()},
+            currency_symbol=currency_symbol,
         )
         return result, True, None
     except Exception as exc:
         return (
-            build_offline_overlap_analysis(findings),
+            build_offline_overlap_analysis(findings, currency_symbol=currency_symbol),
             False,
             f"Could not reach Gemini API ({exc})—showing offline category overlap analysis.",
         )
@@ -498,6 +516,8 @@ def _offline_copilot_answer(
     question: str,
     findings: list[SubscriptionFinding],
     summary: dict[str, float | int],
+    *,
+    currency_symbol: str = "$",
 ) -> tuple[str, list[str]]:
     """Deterministic fallback answer using the exact same Python tools."""
     tools, call_log = build_copilot_tools(findings, summary)
@@ -516,10 +536,10 @@ def _offline_copilot_answer(
             sim = simulate_cancellation(targets, years=years)
             merchants_str = ", ".join(sim["cancelled_merchants"])
             return (
-                f"Cancelling **{merchants_str}** saves **${sim['monthly_savings']:,.2f}/month** "
-                f"(**${sim['yearly_savings']:,.2f}/year**), or **${sim['multi_year_savings']:,.2f}** "
+                f"Cancelling **{merchants_str}** saves **{currency_symbol}{sim['monthly_savings']:,.2f}/month** "
+                f"(**{currency_symbol}{sim['yearly_savings']:,.2f}/year**), or **{currency_symbol}{sim['multi_year_savings']:,.2f}** "
                 f"over {sim['years']} {'year' if sim['years'] == 1 else 'years'}. "
-                f"Your remaining recurring spend would drop to **${sim['remaining_monthly_cost']:,.2f}/month**."
+                f"Your remaining recurring spend would drop to **{currency_symbol}{sim['remaining_monthly_cost']:,.2f}/month**."
             ), call_log
 
     if "overlap" in q or "bundle" in q or "duplicate" in q:
@@ -528,23 +548,23 @@ def _offline_copilot_answer(
         if overlaps:
             lines = [
                 f"- **{o['label']}:** {' + '.join(o['merchants'])} "
-                f"(${o['combined_yearly_cost']:,.2f}/yr combined; save ~${o['estimated_savings']:,.2f}/yr)"
+                f"({currency_symbol}{o['combined_yearly_cost']:,.2f}/yr combined; save ~{currency_symbol}{o['estimated_savings']:,.2f}/yr)"
                 for o in overlaps
             ]
             return (
                 "Overlapping categories detected:\n"
                 + "\n".join(lines)
-                + f"\n\nTotal estimated consolidation savings: **${anom['total_consolidation_savings']:,.2f}/year**."
+                + f"\n\nTotal estimated consolidation savings: **{currency_symbol}{anom['total_consolidation_savings']:,.2f}/year**."
             ), call_log
         return "No overlapping subscription categories were detected.", call_log
 
     # Default: top 3 most expensive + overall summary
     s = get_spend_summary()
     subs = list_subscriptions()
-    top3 = ", ".join(f"**{item['merchant']}** (${item['yearly_cost']:,.2f}/yr)" for item in subs[:3])
+    top3 = ", ".join(f"**{item['merchant']}** ({currency_symbol}{item['yearly_cost']:,.2f}/yr)" for item in subs[:3])
     return (
-        f"You have **{s['subscription_count']} subscriptions** totaling **${s['monthly_cost']:,.2f}/month** "
-        f"(**${s['yearly_cost']:,.2f}/year**). Your top recurring expenses are {top3}."
+        f"You have **{s['subscription_count']} subscriptions** totaling **{currency_symbol}{s['monthly_cost']:,.2f}/month** "
+        f"(**{currency_symbol}{s['yearly_cost']:,.2f}/year**). Your top recurring expenses are {top3}."
     ), call_log
 
 
@@ -555,6 +575,8 @@ def ask_subscription_copilot(
     *,
     api_key: str | None = None,
     model: str = DEFAULT_MODEL,
+    currency_code: str = "USD",
+    currency_symbol: str = "$",
 ) -> tuple[str, list[str], bool, str | None]:
     """Answer a user question about their subscriptions via Gemini function calling.
 
@@ -573,11 +595,11 @@ def ask_subscription_copilot(
 
     resolved_key = (api_key or os.environ.get("GEMINI_API_KEY") or "").strip()
     if not resolved_key:
-        ans, calls = _offline_copilot_answer(q, findings, summary)
+        ans, calls = _offline_copilot_answer(q, findings, summary, currency_symbol=currency_symbol)
         return ans, calls, False, "No GEMINI_API_KEY configured—answered via offline deterministic tools."
 
     if genai is None or genai_types is None:
-        ans, calls = _offline_copilot_answer(q, findings, summary)
+        ans, calls = _offline_copilot_answer(q, findings, summary, currency_symbol=currency_symbol)
         return ans, calls, False, "google-genai is not installed—answered via offline deterministic tools."
 
     tools, call_log = build_copilot_tools(findings, summary)
@@ -585,7 +607,7 @@ def ask_subscription_copilot(
         "You are a precise personal finance copilot for Subscription Leak Finder. "
         "ALWAYS call the provided Python tools to inspect subscriptions, anomalies, overlaps, "
         "or simulate cancellations before answering—never invent merchants, prices, or arithmetic. "
-        "Keep answers concise (under 140 words) in clean Markdown with exact dollar figures from the tools."
+        f"Format all amounts using {currency_symbol} ({currency_code}). Keep answers concise (under 140 words) in clean Markdown with exact figures from the tools."
     )
 
     try:
@@ -598,7 +620,7 @@ def ask_subscription_copilot(
         unique_calls = list(dict.fromkeys(call_log))
         return answer, unique_calls, True, None
     except Exception as exc:
-        ans, calls = _offline_copilot_answer(q, findings, summary)
+        ans, calls = _offline_copilot_answer(q, findings, summary, currency_symbol=currency_symbol)
         return (
             ans,
             list(dict.fromkeys(calls)),
