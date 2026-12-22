@@ -1,8 +1,8 @@
 """Streamlit UI for Subscription Leak Finder.
 
 Keeps all parsing and detection logic in loader.py and detector.py, and optional
-LLM features (summary + category overlap optimizer) in llm_helper.py.
-All uploaded data is processed strictly in-session and never stored.
+LLM features (summary, category overlap optimizer, tool-calling Q&A copilot) in
+llm_helper.py. All uploaded data is processed strictly in-session and never stored.
 """
 
 from __future__ import annotations
@@ -20,7 +20,11 @@ from detector import (
     detect_subscriptions,
     summarize_findings,
 )
-from llm_helper import analyze_category_overlaps, generate_summary_and_tips
+from llm_helper import (
+    analyze_category_overlaps,
+    ask_subscription_copilot,
+    generate_summary_and_tips,
+)
 from loader import StatementLoadError, load_transactions
 from sample_data import generate_sample_dataframe
 
@@ -184,6 +188,66 @@ def _render_overlap_section(
                 )
         else:
             st.success("No redundant category overlaps detected across your active subscriptions.")
+
+
+def _render_copilot_section(
+    findings: list[SubscriptionFinding],
+    summary: dict[str, float | int],
+    findings_key: tuple[object, ...],
+    sidebar_api_key: str,
+) -> None:
+    st.divider()
+    st.subheader("💬 Ask Your Subscription Copilot")
+    st.caption(
+        "Tool-calling Q&A: Gemini invokes deterministic Python calculators over your detected "
+        "subscriptions (never raw bank rows) so every dollar figure is exact."
+    )
+
+    presets = [
+        "If I cancel every subscription with a price hike or trial, how much do I save over 3 years?",
+        "Which subscriptions overlap, and how much can I save by consolidating?",
+        "What are my top 3 most expensive yearly subscriptions?",
+    ]
+    btn_cols = st.columns(3)
+    selected_prompt: str | None = None
+    for idx, label in enumerate(
+        [
+            "3-yr savings if I cancel hikes & trials",
+            "Which subscriptions overlap?",
+            "Top 3 most expensive per year",
+        ]
+    ):
+        with btn_cols[idx]:
+            if st.button(label, use_container_width=True, key=f"preset_q_{idx}"):
+                selected_prompt = presets[idx]
+
+    custom_q = st.text_input(
+        "Or ask your own question",
+        placeholder="e.g. How much do I save in 2 years if I cancel Netflix and Dropbox?",
+    )
+    ask_clicked = st.button("Ask Copilot", type="secondary")
+
+    active_question = selected_prompt or (custom_q.strip() if ask_clicked and custom_q.strip() else None)
+    if active_question:
+        api_key = _get_api_key(sidebar_api_key)
+        with st.spinner("Running deterministic tools and drafting answer..."):
+            answer, tools_called, used_llm, warning = ask_subscription_copilot(
+                active_question,
+                findings,
+                summary,
+                api_key=api_key,
+            )
+        st.session_state["copilot_key"] = findings_key
+        st.session_state["copilot_result"] = (active_question, answer, tools_called, used_llm, warning)
+
+    if st.session_state.get("copilot_key") == findings_key:
+        q_text, answer, tools_called, used_llm, warning = st.session_state["copilot_result"]
+        st.markdown(f"**Q:** {q_text}")
+        if warning:
+            st.caption(f"ℹ️ {warning}")
+        st.markdown(answer)
+        if tools_called:
+            st.caption(f"🔧 Verified via Python tools: `{'`, `'.join(tools_called)}`")
 
 
 def main() -> None:
@@ -352,6 +416,9 @@ def main() -> None:
 
     # Semantic Category Overlap & Bundle Optimizer
     _render_overlap_section(findings, findings_key, sidebar_api_key)
+
+    # Tool-Calling Financial Q&A Copilot
+    _render_copilot_section(findings, summary, findings_key, sidebar_api_key)
 
     # Optional AI summary & cancellation tips
     st.divider()
